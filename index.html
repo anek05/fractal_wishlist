@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Definitiv Fraktalzoom med Mobilstöd & Interaktiv Länk</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: sans-serif;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none; /* Förhindrar zoom/scroll på mobil */
+        }
+        #blocker {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(0,0,0,0.8);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            z-index: 10;
+            cursor: pointer;
+            text-align: center;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+        h1 { margin: 0 0 10px 0; font-weight: normal; font-size: 32px; }
+        p { margin: 0 0 20px 0; opacity: 0.8; font-size: 16px; line-height: 1.5; }
+        
+        /* Siktet */
+        #crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 24px;
+            height: 24px;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            z-index: 5;
+            transition: all 0.2s ease;
+        }
+        .crosshair-line {
+            position: absolute;
+            background-color: rgba(255, 255, 255, 0.7);
+            transition: background-color 0.2s ease;
+        }
+        #crosshair-h { top: 11px; left: 0; width: 24px; height: 2px; }
+        #crosshair-v { top: 0; left: 11px; width: 2px; height: 24px; }
+
+        #crosshair.active .crosshair-line {
+            background-color: #00ff00;
+            box-shadow: 0 0 10px #00ff00;
+        }
+        #crosshair.active {
+            transform: translate(-50%, -50%) scale(1.5);
+        }
+
+        /* Touch-zoner för felsökning/visualisering (osynliga normalt) */
+        #touch-left, #touch-right {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 50%;
+            z-index: 2;
+        }
+        #touch-left { left: 0; }
+        #touch-right { right: 0; }
+    </style>
+</head>
+<body>
+
+    <div id="blocker">
+        <h1>Fraktal Resa</h1>
+        <p id="desktop-instructions"><strong>Dator:</strong> Klicka för att starta.<br>Styr med W A S D • Titta med musen<br>Gå nära skyltar och klicka på dem • ESC för att pausa</p>
+        <p id="mobile-instructions" style="display: none;"><strong>Mobil:</strong> Tryck för att starta.<br>Dra på vänster sida för att gå • Dra på höger sida för att titta<br>Gå nära skyltar och tryck på skärmen</p>
+    </div>
+
+    <div id="touch-left"></div>
+    <div id="touch-right"></div>
+
+    <div id="crosshair">
+        <div id="crosshair-h" class="crosshair-line"></div>
+        <div id="crosshair-v" class="crosshair-line"></div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        // Anpassa instruktioner för mobil/dator
+        if (window.innerWidth <= 768 || 'ontouchstart' in window) {
+            document.getElementById('desktop-instructions').style.display = 'none';
+            document.getElementById('mobile-instructions').style.display = 'block';
+        }
+
+        // --- 1. GRUNDLÄGGANDE SETUP ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x000000, 0.004); 
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 2000);
+        camera.position.set(0, 2, 0);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+        scene.add(ambientLight);
+        const pointLight = new THREE.PointLight(0xffffff, 1.2, 100);
+        camera.add(pointLight);
+        scene.add(camera);
+
+        // --- 2. GOLVET ---
+        const textureLoader = new THREE.TextureLoader();
+        const bumpMap = textureLoader.load('https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/earth_bump_1k.jpg');
+        bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+        bumpMap.repeat.set(1, 100);
+
+        const floorGeometry = new THREE.PlaneGeometry(16, 2000);
+        const floorMaterial = new THREE.MeshStandardMaterial({ 
+            color: 0x222222, roughness: 0.9, bumpMap: bumpMap, bumpScale: 1.0
+        });
+        const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+        floor.rotation.x = -Math.PI / 2;
+        floor.position.y = -3;
+        scene.add(floor);
+
+        // --- 3. BAKGRUNDSFRAKTAL (Tomrummet - FIXAD ZOOM) ---
+        const voidUniforms = { time: { value: 0.0 } };
+        const voidMaterial = new THREE.ShaderMaterial({
+            side: THREE.BackSide,
+            uniforms: voidUniforms,
+            vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+            fragmentShader: `
+                uniform float time; varying vec2 vUv;
+                void main() {
+                    vec2 uv = vUv * 2.0 - 1.0;
+                    // FIX: Zoomen loopar mjukt utan att bli helt svart
+                    float zoom = pow(0.6, sin(time * 0.1) * 1.5 + 1.5); 
+                    vec2 z = uv * zoom * 3.0;
+                    vec2 c = vec2(0.285, 0.01) + vec2(sin(time*0.04)*0.02, cos(time*0.03)*0.02);
+                    
+                    int max_iter = 80; int iter = 0;
+                    for(int i = 0; i < 80; i++) { if(dot(z, z) > 4.0) break; z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c; iter++; }
+                    
+                    float f = float(iter) / float(max_iter);
+                    vec3 color = 0.4 + 0.4 * cos(time * 0.1 + f * 25.0 + vec3(0.0, 1.0, 1.5));
+                    color = pow(color, vec3(1.5));
+                    if(iter == max_iter) color = vec3(0.01);
+                    gl_FragColor = vec4(color, 1.0);
+                }
+            `
+        });
+        const voidGeometry = new THREE.CylinderGeometry(150, 150, 3000, 32, 1, true);
+        voidGeometry.rotateX(Math.PI / 2);
+        const voidMesh = new THREE.Mesh(voidGeometry, voidMaterial);
+        scene.add(voidMesh);
+
+        // --- 4. BÅGARNAS YTFRAKTAL (FIXAD ZOOM) ---
+        const archUniforms = { time: { value: 0.0 } };
+        const archMaterial = new THREE.ShaderMaterial({
+            uniforms: archUniforms,
+            vertexShader: `varying vec2 vLocalPos; void main() { vLocalPos = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+            fragmentShader: `
+                uniform float time; varying vec2 vLocalPos;
+                void main() {
+                    vec2 uv = vLocalPos / 16.0;
+                    // FIX: Loopar mjukt utan att försvinna i svart
+                    float zoom = pow(0.5, sin(time * 0.15) * 1.5 + 1.5);
+                    vec2 z = uv * zoom;
+                    vec2 c = vec2(sin(time * 0.2) * 0.45 + 0.1, cos(time * 0.13) * 0.45);
+                    
+                    int max_iter = 60; int iter = 0;
+                    for(int i = 0; i < 60; i++) { if(dot(z, z) > 4.0) break; z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c; iter++; }
+                    
+                    float f = float(iter) / float(max_iter);
+                    vec3 color = 0.5 + 0.5 * cos(time * 0.3 + f * 20.0 + vec3(0.0, 0.6, 1.0));
+                    if(iter == max_iter) color = vec3(0.1, 0.05, 0.0);
+                    gl_FragColor = vec4(color, 1.0);
+                }
+            `
+        });
+
+        // --- 5. BYGG 3D-TUNNELN ---
+        const arches = [];
+        const archCount = 40; 
+        const archSpacing = 12; 
+        const totalLength = archCount * archSpacing;
+
+        const createHexagonShape = (radius) => {
+            const shape = new THREE.Shape();
+            for (let i = 0; i < 6; i++) {
+                const a = (i / 6) * Math.PI * 2;
+                if (i === 0) shape.moveTo(Math.cos(a)*radius, Math.sin(a)*radius);
+                else shape.lineTo(Math.cos(a)*radius, Math.sin(a)*radius);
+            }
+            return shape;
+        };
+
+        const outerHex = createHexagonShape(16);
+        const innerHex = createHexagonShape(11); 
+        outerHex.holes.push(innerHex);
+        const extrudeSettings = { depth: 3, bevelEnabled: true, bevelSegments: 1, steps: 1, bevelSize: 0.5, bevelThickness: 0.5 };
+        const archGeometry = new THREE.ExtrudeGeometry(outerHex, extrudeSettings);
+        const neonColors = [0x00ffff, 0xff2222, 0x88ff00];
+
+        for (let i = 0; i < archCount; i++) {
+            const arch = new THREE.Mesh(archGeometry, archMaterial);
+            arch.geometry.center();
+            const edgesGeometry = new THREE.EdgesGeometry(archGeometry);
+            const neonMaterial = new THREE.LineBasicMaterial({ color: neonColors[i % neonColors.length], linewidth: 2 });
+            const neonLines = new THREE.LineSegments(edgesGeometry, neonMaterial);
+            arch.add(neonLines); 
+            arch.position.z = -(i * archSpacing);
+            arch.position.y = 2; 
+            arch.userData = { rotSpeed: (Math.random() - 0.5) * 0.002, baseScale: 1.0 + (Math.sin(i * 0.5) * 0.2) };
+            arch.rotation.z = (i % 2 === 0) ? 0 : Math.PI / 6;
+            scene.add(arch);
+            arches.push(arch);
+        }
+
+        // --- 6. SKAPA DEN INTERAKTIVA LÄNKEN (Icebug-skylten) ---
+        function createSignTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 1024; canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+            
+            ctx.fillStyle = 'rgba(10, 15, 10, 0.9)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            ctx.strokeStyle = '#00ff00';
+            ctx.lineWidth = 15;
+            ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
+            
+            ctx.fillStyle = '#ffffff';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = 'bold 60px sans-serif';
+            ctx.fillText('ICEBUG MOSI RB9X SAGE', canvas.width/2, canvas.height/2 - 20);
+            
+            ctx.fillStyle = '#00ff00';
+            ctx.font = '40px sans-serif';
+            ctx.fillText('► KLICKA HÄR FÖR ATT VISA ◄', canvas.width/2, canvas.height/2 + 45);
+            
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        const signGeometry = new THREE.PlaneGeometry(16, 4);
+        const signMaterial = new THREE.MeshBasicMaterial({ 
+            map: createSignTexture(), transparent: true, side: THREE.DoubleSide 
+        });
+        const linkMesh = new THREE.Mesh(signGeometry, signMaterial);
+        // FIX: Flyttad mycket längre bort
+        linkMesh.position.set(0, 3.5, -300);
+        scene.add(linkMesh);
+
+        // --- 7. INPUT: MUS & TANGENTBORD (Dator) ---
+        const blocker = document.getElementById('blocker');
+        let pitch = 0, yaw = 0;
+        let isPlaying = false;
+
+        blocker.addEventListener('click', () => { 
+            if(window.innerWidth > 768) document.body.requestPointerLock(); 
+            else {
+                isPlaying = true;
+                blocker.style.display = 'none';
+                if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
+            }
+        });
+
+        document.addEventListener('pointerlockchange', () => {
+            if (document.pointerLockElement === document.body) {
+                isPlaying = true;
+                blocker.style.display = 'none';
+            } else {
+                isPlaying = false;
+                blocker.style.display = 'flex';
+                velocity.set(0, 0, 0); 
+            }
+        });
+
+        document.addEventListener('mousemove', (event) => {
+            if (isPlaying && document.pointerLockElement === document.body) {
+                yaw -= event.movementX * 0.002;
+                pitch -= event.movementY * 0.002;
+                pitch = Math.max(-Math.PI / 2.2, Math.min(Math.PI / 2.2, pitch));
+                camera.rotation.set(pitch, yaw, 0, 'YXZ');
+            }
+        });
+
+        const keys = { w: false, a: false, s: false, d: false };
+        document.addEventListener('keydown', (e) => { if(keys.hasOwnProperty(e.key.toLowerCase())) keys[e.key.toLowerCase()] = true; });
+        document.addEventListener('keyup', (e) => { if(keys.hasOwnProperty(e.key.toLowerCase())) keys[e.key.toLowerCase()] = false; });
+
+        // --- 8. INPUT: TOUCH (Mobil) ---
+        let touchMove = { id: null, x: 0, y: 0 };
+        let touchLook = { id: null, lastX: 0, lastY: 0 };
+
+        const touchLeft = document.getElementById('touch-left');
+        const touchRight = document.getElementById('touch-right');
+
+        touchLeft.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            if(!isPlaying) return;
+            const touch = e.changedTouches[0];
+            touchMove.id = touch.identifier;
+            touchMove.startX = touch.clientX;
+            touchMove.startY = touch.clientY;
+        }, {passive: false});
+
+        touchLeft.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if(!isPlaying) return;
+            for(let i=0; i<e.changedTouches.length; i++) {
+                const touch = e.changedTouches[i];
+                if(touch.identifier === touchMove.id) {
+                    let dx = touch.clientX - touchMove.startX;
+                    let dy = touch.clientY - touchMove.startY;
+                    touchMove.x = Math.max(-1, Math.min(1, dx / 50));
+                    touchMove.y = Math.max(-1, Math.min(1, dy / 50));
+                }
+            }
+        }, {passive: false});
+
+        const resetMove = (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                if(e.changedTouches[i].identifier === touchMove.id) {
+                    touchMove.id = null;
+                    touchMove.x = 0;
+                    touchMove.y = 0;
+                }
+            }
+        };
+        touchLeft.addEventListener('touchend', resetMove);
+        touchLeft.addEventListener('touchcancel', resetMove);
+
+        touchRight.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            if(!isPlaying) return;
+            const touch = e.changedTouches[0];
+            touchLook.id = touch.identifier;
+            touchLook.lastX = touch.clientX;
+            touchLook.lastY = touch.clientY;
+            
+            // Klick-logik för länk på mobil (måste vara nära!)
+            const distanceToSign = camera.position.distanceTo(linkMesh.position);
+            if (isLookingAtLink && distanceToSign < 25) {
+                window.open('https://www.icebug.com/sv-SE/product/mosi-rb9x-sage', '_blank');
+            }
+        }, {passive: false});
+
+        touchRight.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if(!isPlaying) return;
+            for(let i=0; i<e.changedTouches.length; i++) {
+                const touch = e.changedTouches[i];
+                if(touch.identifier === touchLook.id) {
+                    let dx = touch.clientX - touchLook.lastX;
+                    let dy = touch.clientY - touchLook.lastY;
+                    
+                    yaw -= dx * 0.005;
+                    pitch -= dy * 0.005;
+                    pitch = Math.max(-Math.PI / 2.2, Math.min(Math.PI / 2.2, pitch));
+                    camera.rotation.set(pitch, yaw, 0, 'YXZ');
+
+                    touchLook.lastX = touch.clientX;
+                    touchLook.lastY = touch.clientY;
+                }
+            }
+        }, {passive: false});
+
+        const resetLook = (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                if(e.changedTouches[i].identifier === touchLook.id) {
+                    touchLook.id = null;
+                }
+            }
+        };
+        touchRight.addEventListener('touchend', resetLook);
+        touchRight.addEventListener('touchcancel', resetLook);
+
+        // Klick på datormus för länken
+        window.addEventListener('mousedown', (event) => {
+            const distanceToSign = camera.position.distanceTo(linkMesh.position);
+            if (isPlaying && document.pointerLockElement === document.body && isLookingAtLink && distanceToSign < 25) {
+                window.open('https://www.icebug.com/sv-SE/product/mosi-rb9x-sage', '_blank');
+            }
+        });
+
+        // --- 9. ANIMATION & FYSIK ---
+        const clock = new THREE.Clock();
+        const velocity = new THREE.Vector3();
+        const direction = new THREE.Vector3();
+        const speed = 60.0;
+        
+        const raycaster = new THREE.Raycaster();
+        const centerPos = new THREE.Vector2(0, 0); 
+        let isLookingAtLink = false;
+        const crosshair = document.getElementById('crosshair');
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+            const time = clock.getElapsedTime();
+
+            archUniforms.time.value = time;
+            voidUniforms.time.value = time;
+            voidMesh.position.z = camera.position.z;
+
+            linkMesh.position.y = 3.5 + Math.sin(time * 2) * 0.2;
+            linkMesh.lookAt(camera.position);
+
+            // FIX: Avståndskontroll för skylten
+            const distanceToSign = camera.position.distanceTo(linkMesh.position);
+            
+            raycaster.setFromCamera(centerPos, camera);
+            const intersects = raycaster.intersectObject(linkMesh);
+            
+            // Endast aktiv om vi tittar PÅ den OCH är NÄRA den (< 25 meter)
+            if (intersects.length > 0 && distanceToSign < 25) {
+                if (!isLookingAtLink) {
+                    isLookingAtLink = true;
+                    crosshair.classList.add('active'); 
+                }
+                linkMesh.scale.set(1.05 + Math.sin(time * 10) * 0.05, 1.05 + Math.sin(time * 10) * 0.05, 1);
+            } else {
+                if (isLookingAtLink) {
+                    isLookingAtLink = false;
+                    crosshair.classList.remove('active'); 
+                }
+                linkMesh.scale.set(1, 1, 1);
+            }
+
+            arches.forEach((arch, index) => {
+                arch.rotation.z += arch.userData.rotSpeed;
+                const scale = arch.userData.baseScale + Math.sin(time + index) * 0.05;
+                arch.scale.set(scale, scale, 1);
+
+                if (camera.position.z < arch.position.z - 20) {
+                    arch.position.z -= totalLength;
+                } else if (camera.position.z > arch.position.z + totalLength - 20) {
+                    arch.position.z += totalLength;
+                }
+            });
+
+            if (isPlaying) {
+                velocity.x -= velocity.x * 10.0 * delta;
+                velocity.z -= velocity.z * 10.0 * delta;
+
+                // FIX: A och D korrigerade (D går höger, A går vänster)
+                let moveZ = Number(keys.w) - Number(keys.s); 
+                let moveX = Number(keys.d) - Number(keys.a); 
+
+                if (touchMove.id !== null) {
+                    moveX = touchMove.x;  
+                    moveZ = -touchMove.y; 
+                }
+
+                direction.z = moveZ;
+                direction.x = moveX;
+                direction.normalize(); 
+
+                if (moveZ !== 0) velocity.z -= direction.z * speed * delta;
+                if (moveX !== 0) velocity.x += direction.x * speed * delta; // Nu adderar vi X
+
+                const euler = new THREE.Euler(0, yaw, 0, 'YXZ');
+                const moveVec = new THREE.Vector3(velocity.x * delta, 0, velocity.z * delta).applyEuler(euler);
+
+                camera.position.add(moveVec);
+                camera.position.y = 2; 
+                camera.position.x = Math.max(-6, Math.min(6, camera.position.x)); 
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
